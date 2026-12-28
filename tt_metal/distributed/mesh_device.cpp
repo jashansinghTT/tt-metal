@@ -365,7 +365,11 @@ void MeshDeviceImpl::remove_unsafe_tracked_id(size_t buffer_unique_id) {
     }
 }
 void MeshDeviceImpl::push_corruptible_allocation_scope() {
-    tt::tt_metal::push_corruptible_allocation_scope(this->trace_allocators());
+    std::vector<const TraceAllocationTracker*> trackers;
+    for (const auto* allocator : this->trace_allocators()) {
+        trackers.push_back(allocator->trace_allocation_tracker());
+    }
+    tt::tt_metal::push_corruptible_allocation_scope(trackers);
 }
 void MeshDeviceImpl::pop_corruptible_allocation_scope() { tt::tt_metal::pop_corruptible_allocation_scope(); }
 

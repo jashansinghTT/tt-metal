@@ -14,8 +14,10 @@
 #include <tt-metalium/experimental/allocation_context.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/indestructible.hpp>
+#include <tt-logger/tt-logger.hpp>
 
 #include "impl/allocator/allocator.hpp"
+#include "impl/allocator/trace_allocation_tracker.hpp"
 #include "llrt/rtoptions.hpp"
 
 namespace tt::tt_metal {
@@ -23,7 +25,7 @@ namespace tt::tt_metal {
 namespace {
 
 thread_local std::vector<size_t> pending_traceback_ids;
-thread_local std::vector<std::unordered_set<const AllocatorImpl*>> corruptible_allocation_scope_stack;
+thread_local std::vector<std::unordered_set<const TraceAllocationTracker*>> corruptible_allocation_scope_stack;
 thread_local std::vector<std::string> allocation_context_stack;
 const std::string empty_context;
 
@@ -73,8 +75,8 @@ bool allocation_context_contains(std::string_view ctx) {
         });
 }
 
-void push_corruptible_allocation_scope(const std::vector<AllocatorImpl*>& allocators) {
-    corruptible_allocation_scope_stack.emplace_back(allocators.begin(), allocators.end());
+void push_corruptible_allocation_scope(const std::vector<const TraceAllocationTracker*>& trackers) {
+    corruptible_allocation_scope_stack.emplace_back(trackers.begin(), trackers.end());
 }
 
 void pop_corruptible_allocation_scope() {
@@ -82,15 +84,36 @@ void pop_corruptible_allocation_scope() {
     corruptible_allocation_scope_stack.pop_back();
 }
 
-bool AllocatorImpl::in_corruptible_allocation_scope() const {
+TraceAllocationTracker::TraceAllocationTracker() :
+    tracking_enabled_(trace_allocation_tracking_enabled()),
+    traceback_capture_enabled_(tracking_enabled_ && trace_allocation_diagnostics_enabled()),
+    skip_program_cache_(trace_allocation_skip_program_cache_enabled()) {}
+
+bool TraceAllocationTracker::in_corruptible_allocation_scope() const {
     return std::any_of(
         corruptible_allocation_scope_stack.rbegin(),
         corruptible_allocation_scope_stack.rend(),
-        [this](const auto& allocators) { return allocators.contains(this); });
+        [this](const auto& trackers) { return trackers.contains(this); });
 }
 
-void AllocatorImpl::clear_trace_allocation_state() {
-    std::lock_guard<std::mutex> lock(mutex_);
+void TraceAllocationTracker::verify_safe_allocation() const {
+    if (!allocations_unsafe_ || allocation_context_contains("trace_storage")) {
+        return;
+    }
+
+    // Emit at most once per host thread for the process lifetime, shared across all allocator instances.
+    thread_local static bool warning_generated = false;
+    if (!warning_generated) {
+        log_warning(
+            tt::LogMetal,
+            "Allocating device buffers is potentially unsafe due to the existence of an active trace. These buffers "
+            "may be corrupted once a trace is executed if they are not released before then. Use the trace allocation "
+            "tracker to verify.");
+        warning_generated = true;
+    }
+}
+
+void TraceAllocationTracker::clear() {
     if (traceback_capture_enabled_) {
         erase_pending_traceback_ids(unsafe_allocation_contexts_);
     }
@@ -100,8 +123,8 @@ void AllocatorImpl::clear_trace_allocation_state() {
     allocations_unsafe_ = false;
 }
 
-void AllocatorImpl::register_active_trace(SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id) {
-    std::lock_guard<std::mutex> lock(mutex_);
+void TraceAllocationTracker::register_active_trace(
+    SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id) {
     if (!active_traces_by_manager_[manager_id].insert(trace_id).second) {
         return;
     }
@@ -113,8 +136,8 @@ void AllocatorImpl::register_active_trace(SubDeviceManagerId manager_id, const d
     }
 }
 
-void AllocatorImpl::unregister_active_trace(SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id) {
-    std::lock_guard<std::mutex> lock(mutex_);
+void TraceAllocationTracker::unregister_active_trace(
+    SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id) {
     auto active_manager_it = active_traces_by_manager_.find(manager_id);
     if (active_manager_it == active_traces_by_manager_.end() || active_manager_it->second.erase(trace_id) == 0) {
         return;
@@ -142,8 +165,7 @@ void AllocatorImpl::unregister_active_trace(SubDeviceManagerId manager_id, const
     }
 }
 
-void AllocatorImpl::unregister_active_traces(SubDeviceManagerId manager_id) {
-    std::lock_guard<std::mutex> lock(mutex_);
+void TraceAllocationTracker::unregister_active_traces(SubDeviceManagerId manager_id) {
     if (active_traces_by_manager_.erase(manager_id) == 0) {
         return;
     }
@@ -165,7 +187,7 @@ void AllocatorImpl::unregister_active_traces(SubDeviceManagerId manager_id) {
     }
 }
 
-void AllocatorImpl::retire_buffer_if_unreferenced(size_t buffer_unique_id) {
+void TraceAllocationTracker::retire_buffer_if_unreferenced(size_t buffer_unique_id) {
     for (const auto& manager_traces : unsafe_tracked_ids_by_manager_and_trace_) {
         for (const auto& trace_buffers : manager_traces.second) {
             if (trace_buffers.second.contains(buffer_unique_id)) {
@@ -180,7 +202,7 @@ void AllocatorImpl::retire_buffer_if_unreferenced(size_t buffer_unique_id) {
     }
 }
 
-void AllocatorImpl::record_allocation_if_unsafe(Buffer* buffer) {
+void TraceAllocationTracker::record_allocation_if_unsafe(const Buffer* buffer) {
     if (buffer->buffer_type() == BufferType::TRACE || unsafe_tracked_ids_by_manager_and_trace_.empty() ||
         allocation_context_contains("trace_storage")) {
         return;
@@ -203,7 +225,7 @@ void AllocatorImpl::record_allocation_if_unsafe(Buffer* buffer) {
     }
 }
 
-void AllocatorImpl::record_deallocation(size_t buffer_unique_id) {
+void TraceAllocationTracker::record_deallocation(size_t buffer_unique_id) {
     for (auto& manager_traces : unsafe_tracked_ids_by_manager_and_trace_) {
         for (auto& trace_buffers : manager_traces.second) {
             trace_buffers.second.erase(buffer_unique_id);
@@ -215,7 +237,7 @@ void AllocatorImpl::record_deallocation(size_t buffer_unique_id) {
     }
 }
 
-void AllocatorImpl::record_all_deallocations() {
+void TraceAllocationTracker::record_all_deallocations() {
     for (auto& manager_traces : unsafe_tracked_ids_by_manager_and_trace_) {
         for (auto& trace_buffers : manager_traces.second) {
             trace_buffers.second.clear();
@@ -227,9 +249,8 @@ void AllocatorImpl::record_all_deallocations() {
     unsafe_allocation_contexts_.clear();
 }
 
-std::unordered_map<size_t, std::string> AllocatorImpl::get_unsafe_tracked_ids(
-    SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id) {
-    std::lock_guard<std::mutex> lock(mutex_);
+std::unordered_map<size_t, std::string> TraceAllocationTracker::get_unsafe_tracked_ids(
+    SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id) const {
     std::unordered_map<size_t, std::string> result;
     auto manager_it = unsafe_tracked_ids_by_manager_and_trace_.find(manager_id);
     if (manager_it == unsafe_tracked_ids_by_manager_and_trace_.end()) {
@@ -248,9 +269,14 @@ std::unordered_map<size_t, std::string> AllocatorImpl::get_unsafe_tracked_ids(
     return result;
 }
 
-void AllocatorImpl::remove_unsafe_tracked_id(size_t buffer_unique_id) {
-    std::lock_guard<std::mutex> lock(mutex_);
+void TraceAllocationTracker::remove_unsafe_tracked_id(size_t buffer_unique_id) {
     this->record_deallocation(buffer_unique_id);
+}
+
+void TraceAllocationTracker::collect_unsafe_tracked_ids(std::unordered_set<size_t>& ids) const {
+    for (const auto& allocation : unsafe_allocation_contexts_) {
+        ids.insert(allocation.first);
+    }
 }
 
 std::vector<size_t> drain_pending_traceback_ids() {
@@ -277,9 +303,7 @@ std::unordered_set<size_t> get_all_unsafe_tracked_ids() {
     std::lock_guard<std::mutex> registry_lock(registry.mutex);
     for (const auto* allocator : registry.allocators) {
         std::lock_guard<std::mutex> allocator_lock(allocator->mutex_);
-        for (const auto& allocation : allocator->unsafe_allocation_contexts_) {
-            result.insert(allocation.first);
-        }
+        allocator->trace_allocation_tracker_.collect_unsafe_tracked_ids(result);
     }
     return result;
 }

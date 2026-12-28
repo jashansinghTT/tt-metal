@@ -39,13 +39,10 @@ AllocatorImpl::AllocatorImpl(const AllocatorConfig& alloc_config) :
         alloc_config.l1_unreserved_base,
         alloc_config.worker_l1_size - alloc_config.l1_small_size,
         alloc_config.worker_grid),
-    view_(std::make_unique<Allocator>(this)),
-    tracking_enabled_(trace_allocation_tracking_enabled()),
-    traceback_capture_enabled_(tracking_enabled_ && trace_allocation_diagnostics_enabled()),
-    skip_program_cache_(trace_allocation_skip_program_cache_enabled()) {
+    view_(std::make_unique<Allocator>(this)) {
     // Aggregate allocation queries need every tracking-enabled allocator, even
     // when traceback diagnostics are disabled.
-    if (tracking_enabled_) {
+    if (trace_allocation_tracker_.tracking_enabled()) {
         register_traceback_allocator(this);
     }
 }
@@ -127,23 +124,6 @@ void AllocatorImpl::init_one_bank_per_channel() {
         });
 }
 
-void AllocatorImpl::verify_safe_allocation() const {
-    if (!allocations_unsafe_ || allocation_context_contains("trace_storage")) {
-        return;
-    }
-
-    // Emit at most once per host thread for the process lifetime, shared across all allocator instances.
-    thread_local static bool warning_generated = false;
-    if (!warning_generated) {
-        log_warning(
-            tt::LogMetal,
-            "Allocating device buffers is potentially unsafe due to the existence of an active trace. These buffers "
-            "may be corrupted once a trace is executed if they are not released before then. Use the trace allocation "
-            "tracker to verify.");
-        warning_generated = true;
-    }
-}
-
 DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
     std::lock_guard<std::mutex> lock(mutex_);
     DeviceAddr address = 0;
@@ -152,7 +132,7 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
     auto buffer_type = buffer->buffer_type();
     auto bottom_up = buffer->impl().bottom_up();
     auto num_cores = buffer->num_cores();
-    this->verify_safe_allocation();
+    trace_allocation_tracker_.verify_safe_allocation();
     if (config_->disable_interleaved) {
         TT_FATAL(num_cores.has_value(), "Interleaved allocation is disabled, see validate_num_banks");
     }
@@ -190,9 +170,7 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
         }
         buffer->impl().set_per_core_addresses(std::move(addrs));
         allocated_buffers_.insert(buffer);
-        if (tracking_enabled_ && !unsafe_tracked_ids_by_manager_and_trace_.empty()) [[unlikely]] {
-            this->record_allocation_if_unsafe(buffer);
-        }
+        trace_allocation_tracker_.on_allocate(buffer);
         return buffer->impl().per_core_addresses_.at(cores[0]);
     }
 
@@ -287,9 +265,7 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
         }
     }
     allocated_buffers_.insert(buffer);
-    if (tracking_enabled_ && !unsafe_tracked_ids_by_manager_and_trace_.empty()) [[unlikely]] {
-        this->record_allocation_if_unsafe(buffer);
-    }
+    trace_allocation_tracker_.on_allocate(buffer);
     return address;
 }
 
@@ -309,17 +285,13 @@ void AllocatorImpl::deallocate_buffer(Buffer* buffer) {
             region(BufferType::L1).manager->deallocate_buffer(addr, AllocatorID{bank_id + 1});
         }
         allocated_buffers_.erase(buffer);
-        if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
-            this->record_deallocation(buffer->unique_id());
-        }
+        trace_allocation_tracker_.on_deallocate(buffer->unique_id());
         return;
     }
 
     region(buffer_type).manager->deallocate_buffer(address);
     allocated_buffers_.erase(buffer);
-    if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
-        this->record_deallocation(buffer->unique_id());
-    }
+    trace_allocation_tracker_.on_deallocate(buffer->unique_id());
 }
 
 void AllocatorImpl::deallocate_buffers() {
@@ -329,9 +301,33 @@ void AllocatorImpl::deallocate_buffers() {
             banked_region.manager->deallocate_all();
         }
     }
-    if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
-        this->record_all_deallocations();
-    }
+    trace_allocation_tracker_.on_deallocate_all();
+}
+
+void AllocatorImpl::register_active_trace(SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    trace_allocation_tracker_.register_active_trace(manager_id, trace_id);
+}
+
+void AllocatorImpl::unregister_active_trace(SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    trace_allocation_tracker_.unregister_active_trace(manager_id, trace_id);
+}
+
+void AllocatorImpl::unregister_active_traces(SubDeviceManagerId manager_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    trace_allocation_tracker_.unregister_active_traces(manager_id);
+}
+
+std::unordered_map<size_t, std::string> AllocatorImpl::get_unsafe_tracked_ids(
+    SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return trace_allocation_tracker_.get_unsafe_tracked_ids(manager_id, trace_id);
+}
+
+void AllocatorImpl::remove_unsafe_tracked_id(size_t buffer_unique_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    trace_allocation_tracker_.remove_unsafe_tracked_id(buffer_unique_id);
 }
 
 void AllocatorImpl::set_hybrid_device_allocators(const std::vector<AllocatorImpl*>& device_allocators) {
@@ -580,9 +576,7 @@ void AllocatorImpl::clear() {
             banked_region.manager->clear();
         }
     }
-    if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
-        this->record_all_deallocations();
-    }
+    trace_allocation_tracker_.on_deallocate_all();
 }
 
 void AllocatorConfig::reset() {
@@ -594,10 +588,13 @@ void AllocatorConfig::reset() {
 }
 
 AllocatorImpl::~AllocatorImpl() {
-    if (tracking_enabled_) {
+    if (trace_allocation_tracker_.tracking_enabled()) {
         unregister_traceback_allocator(this);
     }
-    this->clear_trace_allocation_state();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        trace_allocation_tracker_.clear();
+    }
 
     // A derived constructor may throw before every region has its bank manager.
     for (BankedRegion& banked_region : regions_) {
@@ -639,9 +636,7 @@ void AllocatorImpl::override_state(const AllocatorState& state) {
             banked_region.manager->deallocate_all();
         }
     }
-    if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
-        this->record_all_deallocations();
-    }
+    trace_allocation_tracker_.on_deallocate_all();
     allocated_buffers_.clear();
 
     // Apply state for each buffer type

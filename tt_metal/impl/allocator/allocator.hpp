@@ -21,6 +21,7 @@
 #include "impl/allocator/bank_manager.hpp"
 #include "impl/allocator/banked_region.hpp"
 #include "impl/allocator/persistent_l1_arena.hpp"
+#include "impl/allocator/trace_allocation_tracker.hpp"
 
 namespace tt::tt_metal {
 
@@ -189,19 +190,15 @@ private:
     friend class distributed::MeshDeviceImpl;
     friend std::unordered_set<size_t> get_all_unsafe_tracked_ids();
 
+    // Trace allocation tracker API, under the allocator's lock; see TraceAllocationTracker.
     void register_active_trace(SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id);
     void unregister_active_trace(SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id);
     void unregister_active_traces(SubDeviceManagerId manager_id);
     std::unordered_map<size_t, std::string> get_unsafe_tracked_ids(
-        SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id);
+        SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id) const;
     void remove_unsafe_tracked_id(size_t buffer_unique_id);
-    void verify_safe_allocation() const;
-    void record_allocation_if_unsafe(Buffer* buffer);
-    void record_deallocation(size_t buffer_unique_id);
-    void record_all_deallocations();
-    void retire_buffer_if_unreferenced(size_t buffer_unique_id);
-    void clear_trace_allocation_state();
-    bool in_corruptible_allocation_scope() const;
+    // Identifies this allocator in a corruptible allocation scope; not for access without the lock.
+    const TraceAllocationTracker* trace_allocation_tracker() const { return &trace_allocation_tracker_; }
 
     mutable std::mutex mutex_;
 
@@ -234,22 +231,8 @@ private:
 
     // Keep tracker-only state after the allocator's original fields so the
     // compiled-in feature does not perturb their cache layout when tracking is disabled.
-    bool allocations_unsafe_ = false;
-    const bool tracking_enabled_;
-    const bool traceback_capture_enabled_;
-    const bool skip_program_cache_;
-    std::unordered_map<SubDeviceManagerId, std::unordered_set<distributed::MeshTraceId>> active_traces_by_manager_;
-    std::unordered_map<SubDeviceManagerId, std::unordered_map<distributed::MeshTraceId, std::unordered_set<size_t>>>
-        unsafe_tracked_ids_by_manager_and_trace_;
-    std::unordered_map<size_t, std::string> unsafe_allocation_contexts_;
+    // Guarded by mutex_: the allocator notifies it of allocations and frees, and forwards trace registrations to it.
+    TraceAllocationTracker trace_allocation_tracker_;
 };
-
-// Process-wide and thread-local implementation state used by the trace allocation diagnostics layer.
-void push_corruptible_allocation_scope(const std::vector<AllocatorImpl*>& allocators);
-void pop_corruptible_allocation_scope();
-std::vector<size_t> drain_pending_traceback_ids();
-std::unordered_set<size_t> get_all_unsafe_tracked_ids();
-void register_traceback_allocator(AllocatorImpl* allocator);
-void unregister_traceback_allocator(AllocatorImpl* allocator);
 
 }  // namespace tt::tt_metal
