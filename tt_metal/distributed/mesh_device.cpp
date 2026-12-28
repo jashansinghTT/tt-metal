@@ -56,6 +56,7 @@
 #include "distributed/realtime_profiler_manager.hpp"
 #include <tt-metalium/experimental/trace_allocation_tracker.hpp>
 #include "impl/streaming_profiler/receiver.hpp"
+#include "impl/buffers/buffer_impl.hpp"
 #include "impl/buffers/tensor_prefetcher_manager.hpp"
 #include "impl/buffers/drisc_l1_arena.hpp"
 #include "impl/buffers/dram_sender_topology.hpp"
@@ -1903,6 +1904,10 @@ void MeshDeviceImpl::end_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id) 
         this->mesh_id_,
         active_sub_device_manager->id());
     this->mesh_command_queues_[cq_id]->record_end();
+    // L1 buffers alive now either existed before the capture, so they sit above every captured program's static
+    // circular-buffer region (enqueue checked), or were allocated during it and belong to the trace. Any buffer
+    // allocated from here on, including one in the place of a trace's buffer, has this ID or a higher one.
+    trace_buffer->desc->first_buffer_id_after_capture = BufferImpl::peek_next_unique_id();
 
     // End DRAM high water mark tracking if trace_region_size is 0 (dynamic allocation mode)
     auto trace_region_size = this->allocator_impl()->get_config().trace_region_size;
@@ -1934,13 +1939,46 @@ void MeshDeviceImpl::replay_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_i
         *trace_id,
         this->mesh_id_,
         *(active_sub_device_manager->id()));
-    // Re-send any Tensor prefetcher requests captured during this trace's capture, before
-    // dispatching the trace so the host worker can begin filling the pipes as the consuming
-    // program is dispatched. No-op (and no manager created) when the prefetcher is unused.
+    // The queue checks the replay and re-sends the trace's Tensor prefetcher requests, so a caller that uses the
+    // queue directly gets both too.
+    mesh_command_queues_[cq_id]->enqueue_trace(trace_id, blocking);
+}
+
+void MeshDeviceImpl::verify_trace_static_l1_region(
+    const MeshTraceId& trace_id, const MeshTraceDescriptor& trace_desc) const {
+    // Replay rewrites the captured programs' statically allocated circular buffers without the check enqueue runs
+    // against L1 buffers. This is that check: one lookup per sub-device the trace has such a region on, and a scan of
+    // the allocated buffers only while something is in the region.
+    for (const auto& [sub_device_id, l1_limit] : trace_desc.static_l1_replay_limit) {
+        const auto lowest = sub_device_manager_tracker_->lowest_occupied_compute_l1_address(
+            ttsl::Span<const SubDeviceId>(&sub_device_id, 1));
+        if (!lowest.has_value() || *lowest >= l1_limit) [[likely]] {
+            continue;
+        }
+        // Something is in the region. The L1 buffers the capture left there belong to the trace; look for the lowest
+        // one allocated after the capture, by ID, so a buffer allocated in the place of one of them still counts.
+        const auto later = sub_device_manager_tracker_->lowest_compute_l1_buffer_address_below(
+            sub_device_id, l1_limit, trace_desc.first_buffer_id_after_capture);
+        if (!later.has_value()) {
+            continue;
+        }
+        TT_THROW(
+            "Replaying trace {} would overwrite the L1 buffer at {:#x} on sub-device {}: it was allocated after the "
+            "capture, below {:#x}, where the trace's statically allocated circular buffers live. Free it before the "
+            "replay, or allocate it before the capture.",
+            *trace_id,
+            *later,
+            *sub_device_id,
+            l1_limit);
+    }
+}
+
+// NOLINTNEXTLINE(readability-make-member-function-const)
+void MeshDeviceImpl::replay_tensor_prefetcher_requests(const MeshTraceId& trace_id) {
+    // No-op (and no manager created) when the prefetcher is unused.
     if (tensor_prefetcher_) {
         tensor_prefetcher_->replay_trace(trace_id);
     }
-    mesh_command_queues_[cq_id]->enqueue_trace(trace_id, blocking);
 }
 
 uint32_t MeshDeviceImpl::get_trace_buffers_size() const { return trace_buffers_size_; }

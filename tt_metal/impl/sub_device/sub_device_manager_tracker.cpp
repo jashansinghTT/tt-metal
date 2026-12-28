@@ -225,4 +225,19 @@ std::optional<DeviceAddr> SubDeviceManagerTracker::lowest_occupied_compute_l1_ad
     return lowest_addr == std::numeric_limits<DeviceAddr>::max() ? std::nullopt : std::make_optional(lowest_addr);
 }
 
+std::optional<DeviceAddr> SubDeviceManagerTracker::lowest_compute_l1_buffer_address_below(
+    SubDeviceId sub_device_id, DeviceAddr end, size_t min_unique_id) const {
+    const auto& global_allocator = default_sub_device_manager_->allocator(SubDeviceId{0});
+    auto lowest = global_allocator->get_lowest_l1_buffer_address_below(end, min_unique_id);
+    // The default manager's only sub-device allocator is the global one.
+    const auto& allocator = this->get_active_sub_device_manager()->sub_device_allocator(sub_device_id);
+    if (allocator && allocator != global_allocator) {
+        const auto local = allocator->get_lowest_l1_buffer_address_below(end, min_unique_id);
+        if (local.has_value() && (!lowest.has_value() || *local < *lowest)) {
+            lowest = local;
+        }
+    }
+    return lowest;
+}
+
 }  // namespace tt::tt_metal

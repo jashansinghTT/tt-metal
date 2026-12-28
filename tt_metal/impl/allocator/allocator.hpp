@@ -87,6 +87,9 @@ public:
     std::vector<std::pair<DeviceAddr, DeviceAddr>> get_dram_allocations() const;
     // Whether the buffer with this Buffer::unique_id() is allocated at address. Scans every allocated buffer.
     bool is_buffer_allocated_at(size_t unique_id, DeviceAddr address) const;
+    // Lowest address of a live lockstep L1 buffer that starts below `end` and whose Buffer::unique_id() is at least
+    // `min_unique_id`, if any. Scans every allocated buffer.
+    std::optional<DeviceAddr> get_lowest_l1_buffer_address_below(DeviceAddr end, size_t min_unique_id) const;
 
     std::uint32_t get_num_banks(const BufferType& buffer_type) const;
     DeviceAddr get_bank_size(const BufferType& buffer_type) const;

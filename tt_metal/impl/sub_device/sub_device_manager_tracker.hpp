@@ -63,6 +63,11 @@ public:
 
     std::optional<DeviceAddr> lowest_occupied_compute_l1_address(
         ttsl::Span<const SubDeviceId> sub_device_ids = {}) const;
+    // Lowest address of a live lockstep L1 buffer that starts below `end` and whose Buffer::unique_id() is at least
+    // `min_unique_id`, in the allocators lowest_occupied_compute_l1_address({sub_device_id}) looks at. Scans every
+    // allocated buffer.
+    std::optional<DeviceAddr> lowest_compute_l1_buffer_address_below(
+        SubDeviceId sub_device_id, DeviceAddr end, size_t min_unique_id) const;
 
 private:
     void reset_sub_device_state(const std::unique_ptr<SubDeviceManager>& sub_device_manager);

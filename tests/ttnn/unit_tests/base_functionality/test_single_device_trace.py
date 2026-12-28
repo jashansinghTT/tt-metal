@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import gc
+import re
 import tempfile
 import threading
 import typing
@@ -357,3 +358,97 @@ def test_trace_allocation_tracking_release_trace_is_idempotent(device):
     ttnn.release_trace(device, trace_id)
 
     assert output.is_allocated()
+
+
+@skip_for_slow_dispatch()
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 200000}], indirect=True)
+def test_trace_replay_checks_l1_in_circular_buffers(device, expect_error):
+    """Replay rewrites the trace's static circular buffers, so it refuses while a later L1 buffer is in that region.
+
+    This check is always on. The L1 buffers here are allocated in a corruptible scope so that the allocation
+    tracker, when it is on, leaves them to this check.
+    """
+    # Every buffer the trace uses is in DRAM; in L1 its program uses only circular buffers.
+    shape = ttnn.Shape((1, 1, 32, 32))
+    trace_input = ttnn.allocate_tensor_on_device(
+        shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+    )
+    ttnn.neg(trace_input, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    def allocate_l1():
+        with trace_allocation_tracker.corruptible_allocation_scope(device):
+            return ttnn.allocate_tensor_on_device(
+                ttnn.Shape((1, 1, 128, 1024)), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.L1_MEMORY_CONFIG
+            )
+
+    def capture():
+        trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+        trace_output = ttnn.neg(trace_input, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        return trace_id, trace_output
+
+    l1_tensors = []
+    during = None
+    trace_id, trace_output = capture()
+    ttnn.end_trace_capture(device, trace_id, cq_id=0)
+    try:
+        # Fill L1, so the lowest buffers reach down into the circular-buffer region.
+        try:
+            while len(l1_tensors) < 4096:
+                l1_tensors.append(allocate_l1())
+        except RuntimeError as error:
+            assert "Out of Memory" in str(error)
+        lowest = min(tensor.buffer_address() for tensor in l1_tensors)
+        with expect_error(
+            RuntimeError, rf"Replaying trace {int(trace_id)} would overwrite the L1 buffer at {lowest:#x}"
+        ) as error:
+            ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+        region_end = int(re.search(r"below (0x[0-9a-f]+)", str(error.value)).group(1), 16)
+
+        # Only the buffers in the region count: free them and the trace replays, with the others still allocated.
+        inside = [tensor for tensor in l1_tensors if tensor.buffer_address() < region_end]
+        outside = [tensor for tensor in l1_tensors if tensor.buffer_address() >= region_end]
+        assert len(inside) >= 2 and outside
+        for tensor in inside:
+            tensor.deallocate()
+        ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+    finally:
+        ttnn.release_trace(device, trace_id)
+
+    # Capture again with the region free and everything above it full. An L1 buffer the capture itself leaves in the
+    # region belongs to the trace and does not stop its replay; one allocated after the capture, below it or in its
+    # place, does.
+    trace_id, trace_output = capture()
+    try:
+        during = allocate_l1()
+        ttnn.end_trace_capture(device, trace_id, cq_id=0)
+        during_address = during.buffer_address()
+        assert during_address < region_end
+        ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+
+        after = allocate_l1()
+        assert after.buffer_address() < during_address
+        with expect_error(RuntimeError, rf"would overwrite the L1 buffer at {after.buffer_address():#x}"):
+            ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+        after.deallocate()
+        ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+
+        # Same address as the capture's own buffer, but allocated after the capture.
+        during.deallocate()
+        others = []
+        replacement = allocate_l1()
+        while replacement.buffer_address() != during_address and len(others) < 8:
+            others.append(replacement)
+            replacement = allocate_l1()
+        assert replacement.buffer_address() == during_address
+        for tensor in others:
+            tensor.deallocate()
+        with expect_error(RuntimeError, rf"would overwrite the L1 buffer at {during_address:#x}"):
+            ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+        replacement.deallocate()
+        ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+        assert trace_output.is_allocated()
+    finally:
+        ttnn.release_trace(device, trace_id)
+        for tensor in l1_tensors + [during]:
+            if tensor is not None and tensor.is_allocated():
+                tensor.deallocate()

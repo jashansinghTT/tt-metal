@@ -83,6 +83,7 @@ namespace distributed {
 class MeshCommandQueue;
 class MeshDeviceView;
 struct MeshTraceBuffer;
+class MeshTraceDescriptor;
 class MeshCommandQueueBase;
 class MeshDevice;
 class ReleasedWorkloads;
@@ -400,6 +401,14 @@ public:
     void replay_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id, bool blocking);
     void release_mesh_trace(const MeshTraceId& trace_id);
     std::shared_ptr<MeshTraceBuffer> get_mesh_trace(const MeshTraceId& trace_id);
+    // Throws if an L1 buffer allocated after the trace's capture sits in the region of the trace's statically
+    // allocated circular buffers, which replay rewrites. Always on. The command queue runs it on every trace replay,
+    // before sending anything.
+    void verify_trace_static_l1_region(const MeshTraceId& trace_id, const MeshTraceDescriptor& trace_desc) const;
+    // Re-sends the Tensor prefetcher requests captured with the trace, if any. The command queue calls it on every
+    // trace replay, after the checks and before the trace, so the host worker can begin filling the pipes as the
+    // consuming programs are dispatched.
+    void replay_tensor_prefetcher_requests(const MeshTraceId& trace_id);
     uint32_t get_trace_buffers_size() const override;
     void set_trace_buffers_size(uint32_t size) override;
 

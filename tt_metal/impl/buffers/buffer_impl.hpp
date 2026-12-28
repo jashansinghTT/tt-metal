@@ -125,6 +125,9 @@ public:
     static std::atomic<size_t> next_unique_id;
     // Draws a new ID for a Buffer or for the allocation of a MeshBuffer.
     static size_t allocate_unique_id() { return next_unique_id.fetch_add(1); }
+    // The ID allocate_unique_id() draws next. IDs only go up, and a buffer draws its ID right before it is allocated,
+    // so a buffer with this ID or a higher one was allocated after this call.
+    static size_t peek_next_unique_id() { return next_unique_id.load(); }
 
 private:
     static std::shared_ptr<Buffer> create_owning(
