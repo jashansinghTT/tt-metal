@@ -12,12 +12,15 @@
 
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/experimental/allocation_context.hpp>
+#include <enchantum/enchantum.hpp>
+#include <fmt/format.h>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/indestructible.hpp>
 #include <tt-logger/tt-logger.hpp>
 
 #include "impl/allocator/allocator.hpp"
 #include "impl/allocator/trace_allocation_tracker.hpp"
+#include "impl/buffers/buffer_impl.hpp"
 #include "llrt/rtoptions.hpp"
 
 namespace tt::tt_metal {
@@ -57,6 +60,14 @@ bool trace_allocation_skip_program_cache_enabled() {
     return llrt::RunTimeOptions::get_trace_allocation_skip_program_cache_enabled();
 }
 
+TraceAllocationTrackingMode trace_allocation_tracking_mode() {
+    if (!trace_allocation_tracking_enabled()) {
+        return TraceAllocationTrackingMode::Disabled;
+    }
+    return llrt::RunTimeOptions::get_trace_allocation_overlap_only() ? TraceAllocationTrackingMode::Overlap
+                                                                     : TraceAllocationTrackingMode::All;
+}
+
 void push_allocation_context(std::string_view ctx) { allocation_context_stack.emplace_back(ctx); }
 
 void pop_allocation_context() {
@@ -87,7 +98,8 @@ void pop_corruptible_allocation_scope() {
 TraceAllocationTracker::TraceAllocationTracker() :
     tracking_enabled_(trace_allocation_tracking_enabled()),
     traceback_capture_enabled_(tracking_enabled_ && trace_allocation_diagnostics_enabled()),
-    skip_program_cache_(trace_allocation_skip_program_cache_enabled()) {}
+    skip_program_cache_(trace_allocation_skip_program_cache_enabled()),
+    overlap_only_(trace_allocation_tracking_mode() == TraceAllocationTrackingMode::Overlap) {}
 
 bool TraceAllocationTracker::in_corruptible_allocation_scope() const {
     return std::any_of(
@@ -120,11 +132,43 @@ void TraceAllocationTracker::clear() {
     unsafe_allocation_contexts_.clear();
     unsafe_tracked_ids_by_manager_and_trace_.clear();
     active_traces_by_manager_.clear();
+    capturing_footprints_.clear();
+    trace_footprints_by_manager_and_trace_.clear();
     allocations_unsafe_ = false;
+}
+
+void TraceAllocationTracker::begin_capture(const distributed::MeshTraceId& trace_id) {
+    if (!overlap_only_) {
+        return;
+    }
+    capturing_footprints_[trace_id] = TraceFootprint{};
+}
+
+void TraceAllocationTracker::record_capture_footprint(const Buffer* buffer, DeviceAddr address) {
+    // Trace storage is read by replay, never written, so it is not part of what replay can overwrite. Per-core buffers
+    // have no single address range; see record_allocation_if_unsafe.
+    if (capturing_footprints_.empty() || buffer->buffer_type() == BufferType::TRACE ||
+        buffer->impl().per_core_allocation_ || allocation_context_contains("trace_storage")) {
+        return;
+    }
+    const DeviceAddr end = address + buffer->aligned_size_per_bank();
+    if (address >= end) {
+        return;
+    }
+    for (auto& [trace_id, footprint] : capturing_footprints_) {
+        footprint[buffer->buffer_type()].emplace_back(address, end);
+    }
 }
 
 void TraceAllocationTracker::register_active_trace(
     SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id) {
+    if (auto capturing_it = capturing_footprints_.find(trace_id); capturing_it != capturing_footprints_.end()) {
+        for (auto& [type, ranges] : capturing_it->second) {
+            ranges = allocator::coalesce(std::move(ranges));
+        }
+        trace_footprints_by_manager_and_trace_[manager_id][trace_id] = std::move(capturing_it->second);
+        capturing_footprints_.erase(capturing_it);
+    }
     if (!active_traces_by_manager_[manager_id].insert(trace_id).second) {
         return;
     }
@@ -138,6 +182,14 @@ void TraceAllocationTracker::register_active_trace(
 
 void TraceAllocationTracker::unregister_active_trace(
     SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id) {
+    capturing_footprints_.erase(trace_id);
+    if (auto footprints_it = trace_footprints_by_manager_and_trace_.find(manager_id);
+        footprints_it != trace_footprints_by_manager_and_trace_.end()) {
+        footprints_it->second.erase(trace_id);
+        if (footprints_it->second.empty()) {
+            trace_footprints_by_manager_and_trace_.erase(footprints_it);
+        }
+    }
     auto active_manager_it = active_traces_by_manager_.find(manager_id);
     if (active_manager_it == active_traces_by_manager_.end() || active_manager_it->second.erase(trace_id) == 0) {
         return;
@@ -166,6 +218,7 @@ void TraceAllocationTracker::unregister_active_trace(
 }
 
 void TraceAllocationTracker::unregister_active_traces(SubDeviceManagerId manager_id) {
+    trace_footprints_by_manager_and_trace_.erase(manager_id);
     if (active_traces_by_manager_.erase(manager_id) == 0) {
         return;
     }
@@ -202,7 +255,7 @@ void TraceAllocationTracker::retire_buffer_if_unreferenced(size_t buffer_unique_
     }
 }
 
-void TraceAllocationTracker::record_allocation_if_unsafe(const Buffer* buffer) {
+void TraceAllocationTracker::record_allocation_if_unsafe(const Buffer* buffer, DeviceAddr address) {
     if (buffer->buffer_type() == BufferType::TRACE || unsafe_tracked_ids_by_manager_and_trace_.empty() ||
         allocation_context_contains("trace_storage")) {
         return;
@@ -214,12 +267,42 @@ void TraceAllocationTracker::record_allocation_if_unsafe(const Buffer* buffer) {
         return;
     }
 
-    for (auto& manager_traces : unsafe_tracked_ids_by_manager_and_trace_) {
-        for (auto& trace_buffers : manager_traces.second) {
-            trace_buffers.second.insert(buffer->unique_id());
+    // Overlap mode counts a buffer only against traces whose footprint has its addresses. Per-core buffers have no
+    // single address range, and a trace without a footprint was not captured here, so both stay conservative.
+    const bool check_overlap = overlap_only_ && !buffer->impl().per_core_allocation_;
+    const DeviceAddr end = check_overlap ? address + buffer->aligned_size_per_bank() : address;
+    bool recorded = false;
+    for (auto& [manager_id, traces] : unsafe_tracked_ids_by_manager_and_trace_) {
+        const auto footprints_it = trace_footprints_by_manager_and_trace_.find(manager_id);
+        for (auto& [trace_id, buffer_ids] : traces) {
+            if (check_overlap && footprints_it != trace_footprints_by_manager_and_trace_.end()) {
+                const auto footprint_it = footprints_it->second.find(trace_id);
+                if (footprint_it != footprints_it->second.end()) {
+                    const auto ranges_it = footprint_it->second.find(buffer->buffer_type());
+                    if (ranges_it == footprint_it->second.end() ||
+                        !allocator::overlaps(ranges_it->second, {address, end})) {
+                        continue;
+                    }
+                }
+            }
+            buffer_ids.insert(buffer->unique_id());
+            recorded = true;
         }
     }
-    unsafe_allocation_contexts_[buffer->unique_id()] = allocation_context;
+    if (!recorded) {
+        return;
+    }
+    // Overlap mode adds where the buffer is, e.g. "ttnn.neg; L1 [0x1000, 0x1800), 2048 B per bank".
+    unsafe_allocation_contexts_[buffer->unique_id()] =
+        check_overlap
+            ? fmt::format(
+                  "{}; {} [{:#x}, {:#x}), {} B per bank",
+                  allocation_context.empty() ? std::string_view("none") : std::string_view(allocation_context),
+                  enchantum::to_string(buffer->buffer_type()),
+                  address,
+                  end,
+                  end - address)
+            : allocation_context;
     if (traceback_capture_enabled_) {
         pending_traceback_ids.push_back(buffer->unique_id());
     }

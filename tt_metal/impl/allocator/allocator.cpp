@@ -170,8 +170,9 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
         }
         buffer->impl().set_per_core_addresses(std::move(addrs));
         allocated_buffers_.insert(buffer);
-        trace_allocation_tracker_.on_allocate(buffer);
-        return buffer->impl().per_core_addresses_.at(cores[0]);
+        const DeviceAddr first_address = buffer->impl().per_core_addresses_.at(cores[0]);
+        trace_allocation_tracker_.on_allocate(buffer, first_address);
+        return first_address;
     }
 
     switch (buffer_type) {
@@ -265,7 +266,7 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
         }
     }
     allocated_buffers_.insert(buffer);
-    trace_allocation_tracker_.on_allocate(buffer);
+    trace_allocation_tracker_.on_allocate(buffer, address);
     return address;
 }
 
@@ -302,6 +303,11 @@ void AllocatorImpl::deallocate_buffers() {
         }
     }
     trace_allocation_tracker_.on_deallocate_all();
+}
+
+void AllocatorImpl::begin_trace_capture(const distributed::MeshTraceId& trace_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    trace_allocation_tracker_.begin_capture(trace_id);
 }
 
 void AllocatorImpl::register_active_trace(SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id) {

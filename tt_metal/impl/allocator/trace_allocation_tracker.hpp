@@ -10,8 +10,12 @@
 #include <unordered_set>
 #include <vector>
 
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/vocabulary/mesh_trace_id.hpp>
+
+#include "tt_metal/impl/allocator/algorithms/address_ranges.hpp"
 
 namespace tt::tt_metal {
 
@@ -22,6 +26,10 @@ class Buffer;
 // keeps, per active trace, the buffers allocated after that trace's capture that are still alive, with the allocation
 // context of each. Without it, it only keeps which traces are active, to warn on allocation.
 //
+// In overlap mode (TT_METAL_TRACE_ALLOC_TRACKING=overlap) it also keeps, per trace, the memory its capture allocated
+// (its footprint), and a buffer allocated after the capture counts against that trace only if it overlaps that
+// memory.
+//
 // THREAD SAFETY: not thread safe on its own. The AllocatorImpl that owns it notifies it of allocations, frees and
 // trace registrations, and holds its own mutex for every call.
 class TraceAllocationTracker {
@@ -30,16 +38,22 @@ public:
     TraceAllocationTracker();
 
     bool tracking_enabled() const { return tracking_enabled_; }
+    bool overlap_only() const { return overlap_only_; }
 
     // Notifications from the owning allocator. The inline checks keep them cheap while nothing is tracked.
     // Before an allocation: warns, once per thread, while a trace is active and tracking is off.
     void verify_safe_allocation() const;
-    // After `buffer` was allocated.
-    void on_allocate(const Buffer* buffer) {
-        if (tracking_enabled_ && !unsafe_tracked_ids_by_manager_and_trace_.empty()) [[unlikely]] {
-            this->record_allocation_if_unsafe(buffer);
+    // After `buffer` was allocated at `address` (per bank; the buffer does not have it yet).
+    void on_allocate(const Buffer* buffer, DeviceAddr address) {
+        if (tracking_enabled_ && (!unsafe_tracked_ids_by_manager_and_trace_.empty() || !capturing_footprints_.empty()))
+            [[unlikely]] {
+            this->record_capture_footprint(buffer, address);
+            this->record_allocation_if_unsafe(buffer, address);
         }
     }
+    // Overlap mode: the capture of `trace_id` began, so record its footprint until it is registered. A no-op in the
+    // other modes.
+    void begin_capture(const distributed::MeshTraceId& trace_id);
     // After the buffer with this Buffer::unique_id() was freed.
     void on_deallocate(size_t buffer_unique_id) {
         if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
@@ -66,7 +80,8 @@ public:
     void clear();
 
 private:
-    void record_allocation_if_unsafe(const Buffer* buffer);
+    void record_capture_footprint(const Buffer* buffer, DeviceAddr address);
+    void record_allocation_if_unsafe(const Buffer* buffer, DeviceAddr address);
     void record_deallocation(size_t buffer_unique_id);
     void record_all_deallocations();
     void retire_buffer_if_unreferenced(size_t buffer_unique_id);
@@ -76,10 +91,18 @@ private:
     const bool tracking_enabled_;
     const bool traceback_capture_enabled_;
     const bool skip_program_cache_;
+    const bool overlap_only_;
     std::unordered_map<SubDeviceManagerId, std::unordered_set<distributed::MeshTraceId>> active_traces_by_manager_;
     std::unordered_map<SubDeviceManagerId, std::unordered_map<distributed::MeshTraceId, std::unordered_set<size_t>>>
         unsafe_tracked_ids_by_manager_and_trace_;
     std::unordered_map<size_t, std::string> unsafe_allocation_contexts_;
+
+    // Overlap mode only. Per buffer type, the per-bank [begin, end) ranges of a trace's footprint: appended in any
+    // order while the capture runs, and coalesced when the trace is registered.
+    using TraceFootprint = std::unordered_map<BufferType, std::vector<allocator::AddressRange>>;
+    std::unordered_map<distributed::MeshTraceId, TraceFootprint> capturing_footprints_;
+    std::unordered_map<SubDeviceManagerId, std::unordered_map<distributed::MeshTraceId, TraceFootprint>>
+        trace_footprints_by_manager_and_trace_;
 };
 
 // Process-wide and thread-local implementation state used by the trace allocation diagnostics layer.

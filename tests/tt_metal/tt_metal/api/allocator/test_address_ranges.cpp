@@ -23,6 +23,23 @@ TEST(AddressRangesTest, Coalesce) {
     EXPECT_EQ(coalesce({}), Ranges{});
 }
 
+TEST(AddressRangesTest, Overlaps) {
+    const Ranges ranges = {{10, 20}, {20, 30}, {40, 50}};
+    // Inside, across a boundary, and spanning a whole range
+    EXPECT_TRUE(overlaps(ranges, {12, 14}));
+    EXPECT_TRUE(overlaps(ranges, {5, 11}));
+    EXPECT_TRUE(overlaps(ranges, {29, 41}));
+    EXPECT_TRUE(overlaps(ranges, {35, 60}));
+    // Touching ranges share no address
+    EXPECT_FALSE(overlaps(ranges, {0, 10}));
+    EXPECT_FALSE(overlaps(ranges, {30, 40}));
+    EXPECT_FALSE(overlaps(ranges, {50, 60}));
+    // In a gap, an empty range, and an empty list
+    EXPECT_FALSE(overlaps(ranges, {32, 38}));
+    EXPECT_FALSE(overlaps(ranges, {15, 15}));
+    EXPECT_FALSE(overlaps({}, {0, 100}));
+}
+
 TEST(AddressRangesTest, SetIntersection) {
     // Overlapping ranges
     EXPECT_EQ(

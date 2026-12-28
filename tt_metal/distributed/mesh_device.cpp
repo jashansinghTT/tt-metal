@@ -54,6 +54,7 @@
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include "distributed/fd_mesh_command_queue.hpp"
 #include "distributed/realtime_profiler_manager.hpp"
+#include <tt-metalium/experimental/allocation_context.hpp>
 #include <tt-metalium/experimental/trace_allocation_tracker.hpp>
 #include "impl/streaming_profiler/receiver.hpp"
 #include "impl/buffers/tensor_prefetcher_manager.hpp"
@@ -354,6 +355,29 @@ std::unordered_map<size_t, std::string> MeshDeviceImpl::get_unsafe_tracked_ids(
         result.merge(allocator->get_unsafe_tracked_ids(manager_id, trace_id));
     }
     return result;
+}
+void MeshDeviceImpl::verify_trace_tracked_allocations(const MeshTraceId& trace_id) const {
+    if (!trace_allocation_tracking_enabled()) [[likely]] {
+        return;
+    }
+    const auto unsafe = this->get_unsafe_tracked_ids(trace_id);
+    if (unsafe.empty()) {
+        return;
+    }
+    const bool overlap_only = trace_allocation_tracking_mode() == TraceAllocationTrackingMode::Overlap;
+    const std::map<size_t, std::string> sorted_unsafe(unsafe.begin(), unsafe.end());
+    std::string lines;
+    for (const auto& [buffer_unique_id, context] : sorted_unsafe) {
+        lines += context.empty() ? fmt::format("\n  buffer {}", buffer_unique_id)
+                                 : fmt::format("\n  buffer {} ({})", buffer_unique_id, context);
+    }
+    TT_THROW(
+        "Replaying trace {} would overwrite {} live buffer(s) allocated after its capture{}:{}\nFree them before the "
+        "replay, or allocate them before the first trace capture.",
+        *trace_id,
+        sorted_unsafe.size(),
+        overlap_only ? " in memory the capture used" : "",
+        lines);
 }
 // NOLINTNEXTLINE(readability-make-member-function-const)
 void MeshDeviceImpl::remove_unsafe_tracked_id(size_t buffer_unique_id) {
@@ -1884,15 +1908,19 @@ void MeshDeviceImpl::begin_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id
         this->allocator_impl()->begin_dram_high_water_mark_tracking();
     }
     this->mesh_command_queues_[cq_id]->record_begin(trace_id, trace_desc);
+    // After record_begin: a capture that failed to begin must not leave a footprint recording every allocation.
+    if (trace_allocation_tracking_mode() == TraceAllocationTrackingMode::Overlap) [[unlikely]] {
+        for (auto* allocator : this->trace_allocators()) {
+            allocator->begin_trace_capture(trace_id);
+        }
+    }
 }
 
 void MeshDeviceImpl::end_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id) {
     TracyTTMetalEndMeshTrace(*this, this->get_device_ids(), *trace_id);
 
-    // Register the trace on any exit, including thrown exceptions, so subsequent allocations are treated
-    // conservatively until the trace is released.
-    auto register_trace_on_exit = ttsl::make_cleanup([this, trace_id]() { this->register_active_trace(trace_id); });
-
+    // Checked before the guard below: a request naming the wrong CQ or trace leaves the capture running, so it must
+    // not register the trace, which in overlap mode would also stop recording the capture's footprint.
     TT_FATAL(
         this->mesh_command_queues_[cq_id]->trace_id() == trace_id,
         "CQ {} is not being used for tracing tid {}",
@@ -1906,6 +1934,11 @@ void MeshDeviceImpl::end_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id) 
         *trace_id,
         this->mesh_id_,
         active_sub_device_manager->id());
+
+    // Register the trace on any exit, including thrown exceptions, so subsequent allocations are treated
+    // conservatively until the trace is released.
+    auto register_trace_on_exit = ttsl::make_cleanup([this, trace_id]() { this->register_active_trace(trace_id); });
+
     this->mesh_command_queues_[cq_id]->record_end();
 
     // End DRAM high water mark tracking if trace_region_size is 0 (dynamic allocation mode)
@@ -1938,13 +1971,17 @@ void MeshDeviceImpl::replay_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_i
         *trace_id,
         this->mesh_id_,
         *(active_sub_device_manager->id()));
-    // Re-send any Tensor prefetcher requests captured during this trace's capture, before
-    // dispatching the trace so the host worker can begin filling the pipes as the consuming
-    // program is dispatched. No-op (and no manager created) when the prefetcher is unused.
+    // The queue checks the replay and re-sends the trace's Tensor prefetcher requests, so a caller that uses the
+    // queue directly gets both too.
+    mesh_command_queues_[cq_id]->enqueue_trace(trace_id, blocking);
+}
+
+// NOLINTNEXTLINE(readability-make-member-function-const)
+void MeshDeviceImpl::replay_tensor_prefetcher_requests(const MeshTraceId& trace_id) {
+    // No-op (and no manager created) when the prefetcher is unused.
     if (tensor_prefetcher_) {
         tensor_prefetcher_->replay_trace(trace_id);
     }
-    mesh_command_queues_[cq_id]->enqueue_trace(trace_id, blocking);
 }
 
 uint32_t MeshDeviceImpl::get_trace_buffers_size() const { return trace_buffers_size_; }

@@ -329,6 +329,9 @@ public:
     std::unordered_map<size_t, std::string> get_unsafe_tracked_ids(
         SubDeviceManagerId manager_id, const MeshTraceId& trace_id) const;
     void remove_unsafe_tracked_id(size_t buffer_unique_id);
+    // With TT_METAL_TRACE_ALLOC_TRACKING, throws if a buffer the tracker counts as unsafe for the trace is alive. The
+    // command queue runs it on every trace replay, before sending anything.
+    void verify_trace_tracked_allocations(const MeshTraceId& trace_id) const;
     void push_corruptible_allocation_scope();
     void pop_corruptible_allocation_scope();
 
@@ -400,6 +403,10 @@ public:
     void replay_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id, bool blocking);
     void release_mesh_trace(const MeshTraceId& trace_id);
     std::shared_ptr<MeshTraceBuffer> get_mesh_trace(const MeshTraceId& trace_id);
+    // Re-sends the Tensor prefetcher requests captured with the trace, if any. The command queue calls it on every
+    // trace replay, after the checks and before the trace, so the host worker can begin filling the pipes as the
+    // consuming programs are dispatched.
+    void replay_tensor_prefetcher_requests(const MeshTraceId& trace_id);
     uint32_t get_trace_buffers_size() const override;
     void set_trace_buffers_size(uint32_t size) override;
 

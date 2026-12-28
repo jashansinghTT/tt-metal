@@ -33,6 +33,10 @@ std::vector<AddressRange> set_intersection(const std::vector<AddressRange>& a, c
 std::vector<AddressRange> set_difference(
     const std::vector<AddressRange>& ranges, const std::vector<AddressRange>& removed);
 
+/// Whether `range` shares an address with a range of `ranges`, which must be sorted and hold no empty range, as
+/// coalesce() returns for a list without one. An empty `range` overlaps nothing. O(log |ranges|).
+bool overlaps(const std::vector<AddressRange>& ranges, AddressRange range);
+
 /// Removes the addresses below `limit` from any list, dropping ranges that become empty and keeping
 /// the order of the rest. A limit of 0 leaves the list unchanged.
 void trim_below(std::vector<AddressRange>& ranges, DeviceAddr limit);

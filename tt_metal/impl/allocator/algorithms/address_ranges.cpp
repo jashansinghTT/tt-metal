@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <iterator>
 #include <vector>
 #include <sys/types.h>
 
@@ -102,6 +103,18 @@ std::vector<AddressRange> set_difference(
         }
     }
     return result;
+}
+
+bool overlaps(const std::vector<AddressRange>& ranges, AddressRange range) {
+    if (range.first >= range.second) {
+        return false;
+    }
+    // The first range that starts at or after `range` ends; only the one before it can overlap `range`.
+    const auto next =
+        std::lower_bound(ranges.begin(), ranges.end(), range.second, [](const AddressRange& r, DeviceAddr address) {
+            return r.first < address;
+        });
+    return next != ranges.begin() && std::prev(next)->second > range.first;
 }
 
 void trim_below(std::vector<AddressRange>& ranges, DeviceAddr limit) {

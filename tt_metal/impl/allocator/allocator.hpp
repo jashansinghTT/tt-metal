@@ -191,6 +191,7 @@ private:
     friend std::unordered_set<size_t> get_all_unsafe_tracked_ids();
 
     // Trace allocation tracker API, under the allocator's lock; see TraceAllocationTracker.
+    void begin_trace_capture(const distributed::MeshTraceId& trace_id);
     void register_active_trace(SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id);
     void unregister_active_trace(SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id);
     void unregister_active_traces(SubDeviceManagerId manager_id);

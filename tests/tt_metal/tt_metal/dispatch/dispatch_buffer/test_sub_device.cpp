@@ -13,6 +13,7 @@
 #include <exception>
 #include <memory>
 #include <optional>
+#include <string>
 #include <thread>
 #include <variant>
 #include <vector>
@@ -525,6 +526,55 @@ TEST_F(UnitMeshCQSingleCardFixture, TraceAllocationTrackerRoutesGlobalAndManager
                     .contains(global_id));
     distributed::trace_allocation_tracker::unregister_active_trace(mesh_device.get(), shared_trace_id);
     global->deallocate();
+}
+
+// MeshCommandQueue::enqueue_trace is public, and the queue is where every replay is checked: with tracking on, a
+// direct call is refused while a buffer allocated after the capture, in memory the capture used, is alive.
+TEST_F(UnitMeshCQSingleCardFixture, TraceAllocationTrackerChecksDirectQueueReplay) {
+    if (!trace_allocation_tracking_enabled()) {
+        GTEST_SKIP() << "requires TT_METAL_TRACE_ALLOC_TRACKING=1 (or overlap) at startup";
+    }
+
+    auto mesh_device = devices_[0];
+    auto& cq = mesh_device->mesh_command_queue(0);
+    distributed::MeshWorkload workload;
+    workload.add_program(
+        distributed::MeshCoordinateRange(mesh_device->shape()),
+        make_single_kernel_program(
+            *mesh_device,
+            "blank",
+            "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
+            CoreRangeSet(CoreRange({0, 0})),
+            {HalProgrammableCoreType::TENSIX, HalProcessorClassType::DM, 0}));
+    distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/true);
+
+    constexpr uint32_t page_size = 2048;
+    const distributed::ReplicatedBufferConfig size = {.size = page_size};
+    const distributed::DeviceLocalBufferConfig dram_config = {.page_size = page_size, .buffer_type = BufferType::DRAM};
+
+    // The capture allocates and frees a buffer, as an op's intermediate would.
+    const auto trace_id = mesh_device->begin_mesh_trace(cq);
+    distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
+    const DeviceAddr intermediate_address =
+        distributed::MeshBuffer::create(size, dram_config, mesh_device.get())->address();
+    mesh_device->end_mesh_trace(cq, trace_id);
+
+    // Allocated after the capture, in the intermediate's memory.
+    auto late = distributed::MeshBuffer::create(size, dram_config, mesh_device.get());
+    ASSERT_EQ(late->address(), intermediate_address);
+    const std::string expected = "Replaying trace " + std::to_string(*trace_id) +
+                                 " would overwrite 1 live buffer(s) allocated after its capture";
+    try {
+        cq.enqueue_trace(trace_id, /*blocking=*/true);
+        ADD_FAILURE() << "Expected the replay to be refused with: " << expected;
+    } catch (const std::exception& e) {
+        const std::string message = e.what();
+        EXPECT_NE(message.find(expected), std::string::npos) << "Expected: " << expected << "\nGot: " << message;
+        EXPECT_NE(message.find("buffer " + std::to_string(late->unique_id().value())), std::string::npos) << message;
+    }
+    late->deallocate();
+    cq.enqueue_trace(trace_id, /*blocking=*/true);
+    mesh_device->release_mesh_trace(trace_id);
 }
 
 TEST_F(UnitMeshCQSingleCardFixture, TraceAllocationTrackerTagsLazyProgramBuffersAtAllocationSite) {
