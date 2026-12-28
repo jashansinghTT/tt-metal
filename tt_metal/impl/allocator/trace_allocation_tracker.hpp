@@ -26,9 +26,9 @@ class Buffer;
 // keeps, per active trace, the buffers allocated after that trace's capture that are still alive, with the allocation
 // context of each. Without it, it only keeps which traces are active, to warn on allocation.
 //
-// In overlap mode (TT_METAL_TRACE_ALLOC_TRACKING=overlap) it also keeps, per trace, the memory its capture allocated
-// (its footprint), and a buffer allocated after the capture counts against that trace only if it overlaps that
-// memory.
+// In overlap mode (TT_METAL_TRACE_ALLOC_TRACKING=overlap) it also keeps, per trace, the memory its capture found
+// allocated or allocated itself (its footprint), and a buffer allocated after the capture counts against that trace
+// only if it overlaps that memory.
 //
 // THREAD SAFETY: not thread safe on its own. The AllocatorImpl that owns it notifies it of allocations, frees and
 // trace registrations, and holds its own mutex for every call.
@@ -51,9 +51,12 @@ public:
             this->record_allocation_if_unsafe(buffer, address);
         }
     }
-    // Overlap mode: the capture of `trace_id` began, so record its footprint until it is registered. A no-op in the
-    // other modes.
-    void begin_capture(const distributed::MeshTraceId& trace_id);
+    // Overlap mode: the capture of `trace_id` began. Its footprint starts with `allocated`, the per-bank ranges
+    // allocated now by buffer type, so a buffer that existed before the capture and is freed and replaced while the
+    // trace is live (an input or a KV cache the trace writes in place) also counts. A no-op in the other modes.
+    void begin_capture(
+        const distributed::MeshTraceId& trace_id,
+        std::unordered_map<BufferType, std::vector<allocator::AddressRange>> allocated);
     // After the buffer with this Buffer::unique_id() was freed.
     void on_deallocate(size_t buffer_unique_id) {
         if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {

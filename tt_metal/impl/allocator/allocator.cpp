@@ -307,7 +307,17 @@ void AllocatorImpl::deallocate_buffers() {
 
 void AllocatorImpl::begin_trace_capture(const distributed::MeshTraceId& trace_id) {
     std::lock_guard<std::mutex> lock(mutex_);
-    trace_allocation_tracker_.begin_capture(trace_id);
+    if (!trace_allocation_tracker_.overlap_only()) {
+        return;
+    }
+    // What the lockstep allocators hold now, per buffer type. Per-core allocations have no single address range.
+    std::unordered_map<BufferType, std::vector<allocator::AddressRange>> allocated;
+    for (size_t index = 0; index < regions_.size(); index++) {
+        if (regions_[index].manager) {
+            allocated[static_cast<BufferType>(index)] = regions_[index].manager->get_allocated_ranges();
+        }
+    }
+    trace_allocation_tracker_.begin_capture(trace_id, std::move(allocated));
 }
 
 void AllocatorImpl::register_active_trace(SubDeviceManagerId manager_id, const distributed::MeshTraceId& trace_id) {

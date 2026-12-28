@@ -137,11 +137,15 @@ void TraceAllocationTracker::clear() {
     allocations_unsafe_ = false;
 }
 
-void TraceAllocationTracker::begin_capture(const distributed::MeshTraceId& trace_id) {
+void TraceAllocationTracker::begin_capture(
+    const distributed::MeshTraceId& trace_id,
+    std::unordered_map<BufferType, std::vector<allocator::AddressRange>> allocated) {
     if (!overlap_only_) {
         return;
     }
-    capturing_footprints_[trace_id] = TraceFootprint{};
+    // Trace storage, as in record_capture_footprint.
+    allocated.erase(BufferType::TRACE);
+    capturing_footprints_[trace_id] = std::move(allocated);
 }
 
 void TraceAllocationTracker::record_capture_footprint(const Buffer* buffer, DeviceAddr address) {

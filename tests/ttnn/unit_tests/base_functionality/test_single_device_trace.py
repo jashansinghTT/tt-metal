@@ -437,6 +437,41 @@ def test_trace_allocation_overlap_reports_only_overlapping_buffers(device, memor
 @pytest.mark.skipif(
     not trace_allocation_tracker.TRACE_ALLOC_OVERLAP, reason="requires TT_METAL_TRACE_ALLOC_TRACKING=overlap at startup"
 )
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 200000}], indirect=True)
+def test_trace_allocation_overlap_counts_memory_allocated_at_capture_start(device, expect_error):
+    """The trace writes a buffer that existed before its capture; freed and replaced while the trace is live, the
+    replacement is what replay overwrites, so it counts."""
+    shape = ttnn.Shape((1, 1, 32, 32))
+
+    def allocate():
+        return ttnn.allocate_tensor_on_device(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+
+    trace_input = allocate()
+    persistent_output = allocate()
+    ttnn.neg(trace_input, output_tensor=persistent_output)
+    trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+    ttnn.neg(trace_input, output_tensor=persistent_output)
+    ttnn.end_trace_capture(device, trace_id, cq_id=0)
+    try:
+        output_address = persistent_output.buffer_address()
+        persistent_output.deallocate()
+        victim, others = _allocate_into(allocate, output_address)
+        victim_id = victim.buffer_unique_id()
+        with expect_error(RuntimeError, rf"before replay of trace {int(trace_id)} in memory its capture used") as error:
+            ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+        assert re.search(rf"Buffer {victim_id}\b", str(error.value))
+        assert f"DRAM [{output_address:#x}, " in str(error.value)
+        assert set(ttnn._ttnn.operations.trace.get_unsafe_tracked_ids(device, trace_id)) == {victim_id}
+        victim.deallocate()
+        assert all(tensor.is_allocated() for tensor in others + [trace_input])
+    finally:
+        ttnn.release_trace(device, trace_id)
+
+
+@skip_for_slow_dispatch()
+@pytest.mark.skipif(
+    not trace_allocation_tracker.TRACE_ALLOC_OVERLAP, reason="requires TT_METAL_TRACE_ALLOC_TRACKING=overlap at startup"
+)
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 200000, "num_command_queues": 2}], indirect=True)
 def test_trace_allocation_overlap_end_on_wrong_cq_keeps_recording(device, expect_error):
     """Ending a capture on a CQ that is not capturing it is refused, and the capture keeps recording its memory."""
